@@ -1,8 +1,21 @@
-export const exchanges = ['gateio', 'kucoin', 'kraken', 'htx', 'hyperliquid', 'binance', 'bybit', 'okx', 'bitget'] as const;
-export type Exchange = typeof exchanges[number];
+export const exchanges = [
+  'gateio',
+  'kucoin',
+  'kraken',
+  'htx',
+  'hyperliquid',
+  'binance',
+  'bybit',
+  'okx',
+  'bitget',
+] as const;
+export type Exchange = (typeof exchanges)[number];
 export type Market = 'spot' | 'perp';
 export type Level = [price: string, baseSize: string];
-export interface Book { bids: Level[]; asks: Level[] }
+export interface Book {
+  bids: Level[];
+  asks: Level[];
+}
 export interface Rules {
   instrument: string;
   tick: string;
@@ -52,7 +65,10 @@ export interface Leg {
   timeInForce: 'IOC';
   reduceOnly: boolean;
 }
-export interface Receipt { orderId: string; filledQuantity?: string }
+export interface Receipt {
+  orderId: string;
+  filledQuantity?: string;
+}
 export interface Broker {
   validate(): Promise<void>;
   submit(leg: Leg, clientId: string): Promise<Receipt>;

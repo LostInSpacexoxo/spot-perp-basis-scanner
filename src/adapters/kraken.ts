@@ -1,46 +1,121 @@
 import { SpotClient, DerivativesClient } from '@siebly/kraken-api';
+import { D } from '../math.js';
 import { check } from '../types.js';
 import { funding, listed, market, numeric, receipt, rules, timeout, unit, venue } from './shared.js';
 
 export const kraken = venue({
-  env:['KRAKEN_SPOT_API_KEY','KRAKEN_SPOT_API_SECRET','KRAKEN_FUTURES_API_KEY','KRAKEN_FUTURES_API_SECRET'],
-  connect:e => ({ spot:new SpotClient({ apiKey:e.KRAKEN_SPOT_API_KEY,apiSecret:e.KRAKEN_SPOT_API_SECRET },timeout),
-    perp:new DerivativesClient({ apiKey:e.KRAKEN_FUTURES_API_KEY,apiSecret:e.KRAKEN_FUTURES_API_SECRET },timeout) }),
-  async fetch(c,symbol) {
-    const base = symbol === 'BTC' ? 'XBT' : symbol, pair = base + 'USD';
-    const [si,pi,sb] = await Promise.all([c.spot.getAssetPairs({ pair }),c.perp.getInstruments(),c.spot.getOrderBook({ pair,count:50 })]);
-    const [key,s] = listed(Object.entries(si.result).find(([,x]) => x.altname === pair));
-    const p = listed(pi.instruments.find(x => [base,symbol].some(b => x.symbol.toUpperCase() === 'PF_' + b + 'USD')));
-    check(s.status === 'online' && p.tradeable && !p.postOnly && p.type === 'flexible_futures', 'Spot or USD linear perpetual unavailable');
-    const params = { symbol:p.symbol };
-    const [pb,t,fr] = await Promise.all([c.perp.getOrderbook(params),c.perp.getTicker(params),c.perp.getHistoricalFundingRates(params)]);
-    check(t.ticker.tag === 'perpetual' && !t.ticker.suspended && !t.ticker.postOnly,'Perpetual unavailable');
+  env: [
+    'KRAKEN_SPOT_API_KEY',
+    'KRAKEN_SPOT_API_SECRET',
+    'KRAKEN_FUTURES_API_KEY',
+    'KRAKEN_FUTURES_API_SECRET',
+  ],
+  connect: (e) => ({
+    spot: new SpotClient({ apiKey: e.KRAKEN_SPOT_API_KEY, apiSecret: e.KRAKEN_SPOT_API_SECRET }, timeout),
+    perp: new DerivativesClient(
+      { apiKey: e.KRAKEN_FUTURES_API_KEY, apiSecret: e.KRAKEN_FUTURES_API_SECRET },
+      timeout,
+    ),
+  }),
+  async fetch(c, symbol) {
+    const base = symbol === 'BTC' ? 'XBT' : symbol,
+      pair = base + 'USD';
+    const [si, pi, sb] = await Promise.all([
+      c.spot.getAssetPairs({ pair }),
+      c.perp.getInstruments(),
+      c.spot.getOrderBook({ pair, count: 50 }),
+    ]);
+    const [key, s] = listed(Object.entries(si.result).find(([, x]) => x.altname === pair));
+    const p = listed(
+      pi.instruments.find((x) => [base, symbol].some((b) => x.symbol.toUpperCase() === 'PF_' + b + 'USD')),
+    );
+    check(
+      s.status === 'online' && p.tradeable && !p.postOnly && p.type === 'flexible_futures',
+      'Spot or USD linear perpetual unavailable',
+    );
+    const params = { symbol: p.symbol };
+    const [pb, t, fr] = await Promise.all([
+      c.perp.getOrderbook(params),
+      c.perp.getTicker(params),
+      c.perp.getHistoricalFundingRates(params),
+    ]);
+    check(t.ticker.tag === 'perpetual' && !t.ticker.suspended && !t.ticker.postOnly, 'Perpetual unavailable');
     const now = Date.parse(t.serverTime);
-    const start = Math.floor(now/3600000)*3600000;
-    const rate = listed(fr.rates.find(x => Date.parse(x.timestamp) === start));
-    const step = unit(p.contractValueTradePrecision);
-    return { exchange:'kraken',symbol,quote:'USD',spot:market(listed(sb.result[key]),rules(pair,s.tick_size ?? unit(s.pair_decimals),unit(s.lot_decimals),s.ordermin,s.costmin)),
-      perp:market(pb.orderBook,rules(p.symbol,p.tickSize,step,step,0,p.contractSize)),...funding(t.ticker.markPrice,t.ticker.indexPrice,rate.relativeFundingRate,1,start+3600000) };
+    const rate = listed(fr.rates.at(-1)),
+      start = Date.parse(rate.timestamp);
+    const interval = start - Date.parse(listed(fr.rates.at(-2)).timestamp);
+    check(start <= now && now < start + interval, 'Funding observation is stale');
+    const precision = p.contractValueTradePrecision;
+    check(
+      precision != null && Number.isInteger(precision) && Math.abs(precision) <= 30,
+      'Invalid contract trade precision',
+    );
+    const step = new D(10).pow(-precision).toFixed();
+    return {
+      exchange: 'kraken',
+      symbol,
+      quote: 'USD',
+      spot: market(
+        listed(sb.result[key]),
+        rules(pair, s.tick_size ?? unit(s.pair_decimals), unit(s.lot_decimals), s.ordermin, s.costmin),
+      ),
+      perp: market(pb.orderBook, rules(p.symbol, p.tickSize, step, step, 0, p.contractSize)),
+      ...funding(
+        t.ticker.markPrice,
+        t.ticker.indexPrice,
+        rate.relativeFundingRate,
+        interval / 3600000,
+        start + interval,
+      ),
+    };
   },
-  broker:c => ({
+  broker: (c) => ({
     async validate() {
-      const [spot,perp] = await Promise.all([c.spot.getAccountBalance(),c.perp.getAccounts()]);
-      check(spot.error.length === 0 && perp.result === 'success','Kraken account validation failed');
+      const [spot, perp] = await Promise.all([c.spot.getAccountBalance(), c.perp.getAccounts()]);
+      check(spot.error.length === 0 && perp.result === 'success', 'Kraken account validation failed');
     },
-    async submit(l,id) {
+    async submit(l, id) {
       if (l.market === 'spot') {
-        const r = await c.spot.submitOrder({ pair:l.instrument,type:l.side,volume:l.quantity,price:l.price,cl_ord_id:id,ordertype:'limit',timeinforce:'IOC' });
+        const r = await c.spot.submitOrder({
+          pair: l.instrument,
+          type: l.side,
+          volume: l.quantity,
+          price: l.price,
+          cl_ord_id: id,
+          ordertype: 'limit',
+          timeinforce: 'IOC',
+        });
         const txid = listed(r.result.txid?.[0]);
-        return receipt(txid,(await c.spot.getOrders({ txid })).result[txid]?.vol_exec);
+        return receipt(txid, (await c.spot.getOrders({ txid })).result[txid]?.vol_exec);
       }
-      const r = await c.perp.submitOrder({ symbol:l.instrument,side:l.side,size:numeric(l.quantity),limitPrice:numeric(l.price),orderType:'ioc',cliOrdId:id,reduceOnly:l.reduceOnly });
+      const r = await c.perp.submitOrder({
+        symbol: l.instrument,
+        side: l.side,
+        size: numeric(l.quantity),
+        limitPrice: numeric(l.price),
+        orderType: 'ioc',
+        cliOrdId: id,
+        reduceOnly: l.reduceOnly,
+      });
       const orderId = receipt(r.sendStatus.order_id).orderId;
-      if (r.sendStatus.status === 'filled') return receipt(orderId,l.quantity);
-      return receipt(orderId,(await c.perp.getOrderStatus({ orderIds:[orderId] })).orders.find(x => x.order.orderId === orderId)?.order.filled);
+      if (r.sendStatus.status === 'filled') return receipt(orderId, l.quantity);
+      return receipt(
+        orderId,
+        (await c.perp.getOrderStatus({ orderIds: [orderId] })).orders.find((x) => x.order.orderId === orderId)
+          ?.order.filled,
+      );
     },
-    async cancel(l,id) {
-      if (l.market === 'spot') check((await c.spot.cancelOrder({ cl_ord_id:id })).result.count === 1,'Kraken cancellation unconfirmed');
-      else check((await c.perp.cancelOrder({ cliOrdId:id })).cancelStatus.status === 'cancelled','Kraken cancellation unconfirmed');
+    async cancel(l, id) {
+      if (l.market === 'spot')
+        check(
+          (await c.spot.cancelOrder({ cl_ord_id: id })).result.count === 1,
+          'Kraken cancellation unconfirmed',
+        );
+      else
+        check(
+          (await c.perp.cancelOrder({ cliOrdId: id })).cancelStatus.status === 'cancelled',
+          'Kraken cancellation unconfirmed',
+        );
     },
   }),
 });
