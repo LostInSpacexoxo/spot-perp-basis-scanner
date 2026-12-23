@@ -1,11 +1,20 @@
 import { RestClient } from 'gateio-api';
 import { D } from '../math.js';
 import { check } from '../types.js';
-import { funding, market, numeric, receipt, rules, timeout, unit, venue } from './shared.js';
+import { funding, market, receipt, rules, timeout, unit, venue } from './shared.js';
 
 export const gateio = venue({
   env: ['GATEIO_API_KEY', 'GATEIO_API_SECRET'],
-  connect: (e) => new RestClient({ apiKey: e.GATEIO_API_KEY, apiSecret: e.GATEIO_API_SECRET }, timeout),
+  connect: (e) =>
+    new RestClient(
+      {
+        apiKey: e.GATEIO_API_KEY,
+        apiSecret: e.GATEIO_API_SECRET,
+        customFetchFn: (url, init) =>
+          fetch(url, { ...init, headers: { ...init.headers, 'X-Gate-Size-Decimal': '1' } }),
+      },
+      timeout,
+    ),
   async fetch(c, symbol) {
     const name = symbol + '_USDT';
     const spot = { currency_pair: name },
@@ -21,6 +30,7 @@ export const gateio = venue({
         s.trade_status === 'tradable' &&
         p.name === name &&
         p.type === 'direct' &&
+        (p.status == null || p.status === 'trading') &&
         !p.in_delisting,
       'Spot or linear contract unavailable',
     );
@@ -76,7 +86,8 @@ export const gateio = venue({
         settle: 'usdt',
         contract: l.instrument,
         text,
-        size: numeric(l.quantity) * (l.side === 'sell' ? -1 : 1),
+        // @ts-expect-error Gate's decimal-size protocol accepts a string. The 1.8.0 SDK types the legacy integer format.
+        size: (l.side === 'sell' ? '-' : '') + l.quantity,
         price: l.price,
         tif: 'ioc',
         reduce_only: l.reduceOnly,

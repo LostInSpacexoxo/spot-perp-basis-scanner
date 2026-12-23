@@ -30,7 +30,7 @@ export const htx = venue({
     const f = fr.data,
       next = Number(f.funding_time);
     let interval = Number(f.next_funding_time) - next;
-    if (interval <= 0) {
+    if (!Number.isFinite(interval) || interval <= 0) {
       const h = await c.perp.getLinearSwapHistoricalFundingRate({ ...params, page_size: 3 });
       const previous = Math.max(...h.data.data.map((x) => Number(x.funding_time)).filter((t) => t < next));
       interval = next - previous;
@@ -82,7 +82,7 @@ export const htx = venue({
           price: l.price,
           lever_rate: 1,
           order_price_type: 'ioc',
-          offset: l.reduceOnly ? 'close' : 'open',
+          offset: 'both',
           reduce_only: l.reduceOnly ? 1 : 0,
         });
         const orderId = receipt(r.data.order_id_str).orderId;

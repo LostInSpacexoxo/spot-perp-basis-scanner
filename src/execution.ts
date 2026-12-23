@@ -142,6 +142,7 @@ export async function executeHedge(o: ExecutionOptions) {
       await tx.append({ type: 'intent', record: r });
       rows.push(r);
     } else {
+      check(r.closes || open.length <= count, 'Open hedge cap exceeded');
       // Only a leg without a durable dispatch marker can be resumed. Revalidate its entire order.
       for (const m of markets) {
         if (r[m].state === 'planned')
@@ -156,11 +157,11 @@ export async function executeHedge(o: ExecutionOptions) {
       const id = r.hedgeId,
         today = day(),
         l = r.plan[market];
-      const used = dailyUsage(rows, today);
-      check(
-        used.plus(r[market].day === today ? 0 : l.riskNotional).lte(daily),
-        'Daily notional cap exceeded',
-      );
+      let required = dailyUsage(rows, today);
+      for (const m of markets) {
+        if (r[m].state === 'planned' && r[m].day !== today) required = required.plus(r.plan[m].riskNotional);
+      }
+      check(required.lte(daily), 'Daily notional cap exceeded');
       await tx.append({ type: 'sending', id, market, day: today });
       let result: Receipt;
       try {

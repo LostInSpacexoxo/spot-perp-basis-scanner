@@ -168,3 +168,41 @@ test('processes serialize read-check-reserve and never exceed the open cap', asy
   assert.deepEqual((await Promise.all([run('one'), run('two')])).sort(), [0, 1]);
   assert.equal((await journal.status()).openHedges, 1);
 });
+
+test('resume rechecks rules and dispatches only a pristine second leg', async (t) => {
+  const { options, adapter, calls, journal } = await setup(t);
+  const opts = { ...options, live: true };
+  const first = await executeHedge(opts);
+  const lines = (await readFile(journal.path, 'utf8')).trimEnd().split('\n');
+  // Simulate process death after the first confirmed receipt was fsynced.
+  await writeFile(journal.path, lines.slice(0, 3).join('\n') + '\n');
+  calls.length = 0;
+  adapter.fetch = async () => {
+    const s = structuredClone(snapshot);
+    s.perp.rules.tick = '1';
+    s.perp.rules.multiplier = '0.001';
+    return s;
+  };
+  await assert.rejects(executeHedge(opts), /Market changed/);
+  assert.deepEqual(calls, ['validate']);
+  adapter.fetch = async () => snapshot;
+  const resumed = await executeHedge(opts);
+  assert.equal(resumed.state, 'hedged');
+  const submitted = calls.filter(Array.isArray);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0][1].market, 'perp');
+  assert.equal(submitted[0][2], first.perp.clientId);
+});
+test('resuming a prior UTC day reserves the whole remaining pair before dispatch', async (t) => {
+  const { options, journal, calls } = await setup(t);
+  const opts = { ...options, live: true };
+  await executeHedge(opts);
+  const intent = JSON.parse((await readFile(journal.path, 'utf8')).split('\n')[0]);
+  intent.event.record.spot.day = '2000-01-01';
+  intent.event.record.perp.day = '2000-01-01';
+  await writeFile(journal.path, JSON.stringify(intent) + '\n');
+  calls.length = 0;
+  await assert.rejects(executeHedge({ ...opts, maxDailyNotional: '100' }), /Daily notional/);
+  assert.equal((await journal.status(true)).dailyNotional, '0');
+  assert.deepEqual(calls, ['validate']);
+});

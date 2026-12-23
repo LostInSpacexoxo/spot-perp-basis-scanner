@@ -92,14 +92,57 @@ function limitPrice(ref: Decimal, rules: Rules, buy: boolean, protection: Decima
   check(buy ? price.gte(ref) : price.lte(ref), 'Protection leaves no executable tick');
   return price;
 }
-function commonStep(a: Decimal, b: Decimal) {
-  const scale = new D(10).pow(Math.max(a.dp(), b.dp()));
-  const x = BigInt(a.times(scale).toFixed(0)),
-    y = BigInt(b.times(scale).toFixed(0));
-  let i = x,
-    j = y;
-  while (j) [i, j] = [j, i % j];
-  return new D(String((x / i) * y)).div(scale);
+// A lot-count ratio of perpStep / spotStep produces an exact hedge. Walk the
+// Stern-Brocot bounds in integer multiples until their mediant exceeds either
+// lot budget. Every closer fraction then exceeds a budget too.
+function matchLots(target: Decimal, spotStep: Decimal, perpStep: Decimal): [Decimal, Decimal] {
+  const scale = new D(10).pow(Math.max(spotStep.dp(), perpStep.dp()));
+  const spotUnits = BigInt(spotStep.times(scale).toFixed(0));
+  const perpUnits = BigInt(perpStep.times(scale).toFixed(0));
+  const spotMax = BigInt(target.div(spotStep).floor().toFixed(0));
+  const perpMax = BigInt(target.div(perpStep).floor().toFixed(0));
+  check(spotMax > 0n && perpMax > 0n, 'Quantity below instrument minimum');
+  type Pair = [spotLots: bigint, perpLots: bigint];
+  const gap = ([s, p]: Pair) => perpUnits * p - spotUnits * s;
+  const min = (a: bigint, b: bigint) => (a < b ? a : b);
+  function room([s, p]: Pair, [ds, dp]: Pair) {
+    if (!ds) return (perpMax - p) / dp;
+    if (!dp) return (spotMax - s) / ds;
+    return min((spotMax - s) / ds, (perpMax - p) / dp);
+  }
+  let lower: Pair = [0n, 1n],
+    upper: Pair = [1n, 0n];
+  let candidates: Pair[] = [lower, upper];
+  while (lower[0] + upper[0] <= spotMax && lower[1] + upper[1] <= perpMax) {
+    const mid: Pair = [lower[0] + upper[0], lower[1] + upper[1]];
+    const sign = gap(mid);
+    if (!sign) {
+      candidates = [mid];
+      break;
+    }
+    const [bound, other] = sign > 0n ? [lower, upper] : [upper, lower];
+    const jumps = min(-gap(bound) / gap(other), room(bound, other));
+    bound[0] += jumps * other[0];
+    bound[1] += jumps * other[1];
+    if (!gap(bound)) {
+      candidates = [bound];
+      break;
+    }
+  }
+  let best: [Decimal, Decimal] = [new D(0), new D(0)];
+  let error = new D(1);
+  for (const [s, p] of candidates) {
+    if (!s || !p) continue;
+    const k = min(spotMax / s, perpMax / p);
+    const spot = spotStep.times((k * s).toString()),
+      perp = perpStep.times((k * p).toString());
+    const mismatch = spot.minus(perp).abs().div(D.max(spot, perp));
+    if (mismatch.lt(error) || (mismatch.eq(error) && spot.plus(perp).gt(best[0].plus(best[1])))) {
+      best = [spot, perp];
+      error = mismatch;
+    }
+  }
+  return best;
 }
 function makeLeg(s: Snapshot, market: Market, base: Decimal, buy: boolean, price: Decimal): Leg {
   const { book, rules } = s[market];
@@ -136,7 +179,8 @@ export function planHedgedCarry(s: Snapshot, options: PlanOptions) {
     (options.targetNotional === undefined) !== (options.baseQuantity === undefined),
     'Specify exactly one notional or base quantity',
   );
-  computeBasisMetrics(s, options);
+  const quoted = computeBasisMetrics(s, options);
+  check(options.unwind === undefined || typeof options.unwind === 'boolean', 'Invalid unwind flag');
   const unwind = options.unwind ?? false;
   const protection = nonnegative(options.protectionBps ?? '10');
   check(protection.lt(10000), 'Protection must be below 10000 bps');
@@ -149,43 +193,21 @@ export function planHedgedCarry(s: Snapshot, options: PlanOptions) {
       ? positive(options.baseQuantity)
       : positive(options.targetNotional!).div(D.max(sp, pp, spotRef, perpRef));
   const step = (r: Rules) => positive(r.step).times(positive(r.multiplier));
-  const ss = step(s.spot.rules),
-    ps = step(s.perp.rules);
-  const grid = commonStep(ss, ps);
-  const exact = target.div(grid).floor().times(grid);
-  let sq = exact,
-    pq = exact;
-  if (exact.isZero()) {
-    // Match the closest feasible pair below target on non-divisible grids.
-    const coarse = D.max(ss, ps),
-      fine = D.min(ss, ps);
-    const count = target.div(coarse).floor(),
-      fineMax = target.div(fine).floor();
-    check(count.lte(100000), 'No exact hedge on these grids within sizing search limit');
-    let best = new D(1);
-    for (let k = count.toNumber(); k > 0; --k) {
-      const a = coarse.times(k);
-      const units = a.div(fine);
-      for (const n of [units.floor(), D.min(units.ceil(), fineMax)]) {
-        const b = n.times(fine);
-        const delta = a.minus(b).abs().div(D.max(a, b));
-        if (delta.lt(best)) {
-          best = delta;
-          [sq, pq] = ss.gte(ps) ? [a, b] : [b, a];
-        }
-      }
-    }
-  }
+  const [sq, pq] = matchLots(target, step(s.spot.rules), step(s.perp.rules));
   const spot = makeLeg(s, 'spot', sq, !unwind, sp);
   const perp = makeLeg(s, 'perp', pq, unwind, pp);
   const mismatch = sq.minus(pq).abs().times(10000).div(D.max(sq, pq));
   check(mismatch.lte(nonnegative(options.maxDeltaMismatchBps ?? '50')), 'Delta mismatch exceeds cap');
-  const entryBasis = basis(new D(perp.estimatedPrice), new D(spot.estimatedPrice));
-  const metrics = carry(s, options, entryBasis);
+  const executionBasis = basis(new D(perp.estimatedPrice), new D(spot.estimatedPrice)).times(unwind ? -1 : 1);
+  const protectedBasis = basis(pp, sp).times(unwind ? -1 : 1);
+  // On exit, the forward carry estimate describes the short being relinquished.
+  const metrics = unwind ? quoted : carry(s, options, executionBasis);
   if (options.minBasisBps !== undefined)
-    check(entryBasis.gte(number(options.minBasisBps)), 'Basis below guard');
-  if (options.minApr !== undefined)
-    check(new D(metrics.netCarryApr).gte(number(options.minApr)), 'APR below guard');
+    check(protectedBasis.gte(number(options.minBasisBps)), 'Basis below guard at protected prices');
+  if (options.minApr !== undefined) {
+    const guarded = unwind ? quoted : carry(s, options, protectedBasis);
+    check(new D(guarded.netCarryApr).gte(number(options.minApr)), 'APR below guard');
+  }
   const entryFees = sq
     .times(spot.estimatedPrice)
     .times(metrics.spotFeeBps)
@@ -197,6 +219,8 @@ export function planHedgedCarry(s: Snapshot, options: PlanOptions) {
     unwind,
     spot,
     perp,
+    executionBasisBps: executionBasis.toFixed(),
+    protectedBasisBps: protectedBasis.toFixed(),
     deltaMismatchBps: mismatch.toFixed(),
     estimatedFees: entryFees.toFixed(),
     expectedFundingPerDay: pq

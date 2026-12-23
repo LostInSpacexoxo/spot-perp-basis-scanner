@@ -440,3 +440,50 @@ test('unlisted Hyperliquid spot and denied requests produce isolated, safe skip 
   assert.doesNotMatch(JSON.stringify(r), /private data/);
   assert.throws(() => adapters.hyperliquid.broker(), /credentials/);
 });
+
+test('Gate requests fractional contract metadata through the actual SDK transport', async (t) => {
+  const fixtures = responses().gateio;
+  const paths = {
+    '/spot/currency_pairs/BTC_USDT': fixtures.getSpotCurrencyPair,
+    '/spot/order_book': fixtures.getSpotOrderBook,
+    '/futures/usdt/contracts/BTC_USDT': {
+      ...fixtures.getFuturesContract,
+      enable_decimal: true,
+      order_size_min: '0.1',
+    },
+    '/futures/usdt/order_book': fixtures.getFuturesOrderBook,
+  };
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname.replace('/api/v4', '');
+    assert.equal(init.headers['X-Gate-Size-Decimal'], '1');
+    assert.equal(init.headers.KEY, undefined);
+    assert.equal(init.method, 'GET');
+    assert.ok(Object.hasOwn(paths, path));
+    requests.push(path);
+    return new Response(JSON.stringify(paths[path]));
+  });
+  const result = await createAdapters({ env: {} }).gateio.fetch('BTC');
+  assert.equal(result.perp.rules.step, '0.1');
+  assert.equal(requests.length, 4);
+});
+test('ranking selects decimal net carry, funding or entry basis and applies venue fees', async () => {
+  const defs = responses();
+  const b = createAdapters({ clients: { binance: mock(defs.binance, []), bybit: mock(defs.bybit, []) } });
+  const fetch = b.bybit.fetch;
+  b.bybit.fetch = async (symbol) => {
+    const s = await fetch(symbol);
+    s.fundingRate = '0.0002';
+    s.perp.book.bids[0][0] = '100.5';
+    return s;
+  };
+  const opts = {
+    adapters: b,
+    exchanges: ['binance', 'bybit'],
+    symbols: ['BTC'],
+    fees: { bybit: { spotFeeBps: '500' } },
+  };
+  assert.equal((await scanMarkets(opts)).opportunities[0].exchange, 'binance');
+  assert.equal((await scanMarkets({ ...opts, sort: 'entry-basis' })).opportunities[0].exchange, 'binance');
+  assert.equal((await scanMarkets({ ...opts, sort: 'funding-apr' })).opportunities[0].exchange, 'bybit');
+});

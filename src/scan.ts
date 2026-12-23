@@ -1,5 +1,5 @@
 import { baseSymbol, createAdapters } from './adapters/index.js';
-import { computeBasisMetrics, D } from './math.js';
+import { computeBasisMetrics, D, positive, nonnegative } from './math.js';
 import {
   check,
   exchanges,
@@ -32,6 +32,19 @@ export async function scanMarkets(options: ScanOptions) {
     symbols.length && selected.length && selected.every((e) => exchanges.includes(e)),
     'Select known exchanges and base symbols',
   );
+  const fields = {
+    'net-apr': 'netCarryApr',
+    'funding-apr': 'fundingApr',
+    'entry-basis': 'entryBasisBps',
+  } as const;
+  const sort = options.sort ?? 'net-apr';
+  check(Object.hasOwn(fields, sort), 'Unknown sort metric');
+  const key = fields[sort];
+  positive(options.holdingDays ?? '30');
+  for (const fees of [options, ...Object.values(options.fees ?? {})]) {
+    if (fees.spotFeeBps !== undefined) nonnegative(fees.spotFeeBps);
+    if (fees.perpFeeBps !== undefined) nonnegative(fees.perpFeeBps);
+  }
   await Promise.all(
     selected.map(async (exchange) => {
       for (const symbol of symbols) {
@@ -47,10 +60,6 @@ export async function scanMarkets(options: ScanOptions) {
       }
     }),
   );
-  const key = (
-    { 'net-apr': 'netCarryApr', 'funding-apr': 'fundingApr', 'entry-basis': 'entryBasisBps' } as const
-  )[options.sort ?? 'net-apr'];
-  check(key, 'Unknown sort metric');
   const tie = (a: { exchange: string; symbol: string }, b: typeof a) =>
     a.exchange.localeCompare(b.exchange) || a.symbol.localeCompare(b.symbol);
   opportunities.sort((a, b) => new D(b[key]).cmp(a[key]) || tie(a, b));

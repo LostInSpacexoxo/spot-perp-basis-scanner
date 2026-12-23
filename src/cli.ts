@@ -204,7 +204,7 @@ async function main(args: string[]) {
             r.hedgeId,
             r.plan.exchange,
             r.plan.symbol,
-            r.state,
+            r.state === 'hedged' && !r.open ? 'closed' : r.state,
             r.spot.state,
             r.perp.state,
             r.filledDeltaMismatchBps ?? 'unknown',
@@ -292,7 +292,7 @@ async function main(args: string[]) {
         ' | funding/day ' +
         p.expectedFundingPerDay +
         ' | break-even days ' +
-        (p.breakevenDays ?? 'never'),
+        (p.breakevenDays === null ? 'never' : new D(p.breakevenDays).toFixed(2)),
     ].join('\n'),
   );
 }
