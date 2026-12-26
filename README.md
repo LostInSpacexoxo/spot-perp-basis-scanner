@@ -1,21 +1,26 @@
 # spot-perp-basis-scanner
 
-## Install from GitHub
+Install from npm with Node.js 20+:
 
-Use GitHub to install v0.1.0 while npm publishing is rate-limited. With Node.js 20 or newer, installing from a checkout builds the CLI and the typed ESM library.
+```sh
+npm install spot-perp-basis-scanner
+npx spot-perp-basis-scanner --help
+```
+
+Or install from GitHub:
+
+```sh
+npm install git+https://github.com/LostInSpacexoxo/spot-perp-basis-scanner.git
+npx spot-perp-basis-scanner --help
+```
+
+Or build from a local checkout:
 
 ```sh
 git clone https://github.com/LostInSpacexoxo/spot-perp-basis-scanner.git
 cd spot-perp-basis-scanner
 npm install
 node dist/cli.js --help
-```
-
-To install the package in another project, run these commands there.
-
-```sh
-npm install git+https://github.com/LostInSpacexoxo/spot-perp-basis-scanner.git
-npx spot-perp-basis-scanner --help
 ```
 
 Compare spot and linear perpetual books on the same exchange, rank estimated cash-and-carry yields, and size a spot buy against a perpetual short. Execution defaults to a journaled simulation. The library uses the Siebly SDKs because their request signing, typed models, and consistent exchange wrappers are easy to use. It has no telemetry.
